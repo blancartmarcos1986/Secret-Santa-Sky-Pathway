@@ -862,7 +862,7 @@
       draw.participants.forEach(p => {
         const opt = document.createElement("option");
         opt.value = p.id;
-        opt.textContent = `${p.name} (${p.role})`;
+        opt.textContent = p.name;
         if (p.id === prevA) opt.selected = true;
         selA.appendChild(opt);
       });
@@ -888,7 +888,7 @@
         const label = document.createElement("label");
         label.className = "flex items-center justify-between p-2.5 rounded-xl bg-white/5 hover:bg-white/10 cursor-pointer text-xs";
         label.innerHTML = `
-          <span><strong>${p.name}</strong> <span class="text-slate-400">(${p.role})</span></span>
+          <span><strong>${p.name}</strong></span>
           <input type="checkbox" ${isExcluded ? "checked" : ""} onchange="toggleExclusion('${selectedA}', '${p.id}', this.checked)" class="w-4 h-4 accent-rose-500" />
         `;
         containerB.appendChild(label);
@@ -1104,7 +1104,7 @@
           .forEach(p => {
             const opt = document.createElement("option");
             opt.value = p.id;
-            opt.textContent = `${p.name} (${p.role})`;
+            opt.textContent = p.name;
             dropdown.appendChild(opt);
           });
       }
