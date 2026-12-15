@@ -327,9 +327,14 @@
           <div class="glass-card rounded-2xl p-5">
             <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
               <h3 class="font-bold text-base text-white">Lista de Participantes (<span id="participantCountBadge">0</span>)</h3>
-              <button onclick="copyAllCredentials()" class="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-amber-300 cursor-pointer">
-                📋 Copiar lista de nombres y PINs
-              </button>
+              <div class="flex gap-2">
+                <button onclick="copyAllCredentials()" class="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-amber-300 cursor-pointer">
+                  📋 Copiar lista de nombres y PINs
+                </button>
+                <button onclick="clearAllParticipants()" class="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-xs font-semibold text-rose-300 cursor-pointer">
+                  🗑️ Vaciar lista
+                </button>
+              </div>
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-left border-collapse text-sm">
@@ -396,6 +401,9 @@
               <button id="runDrawButton" onclick="runSecretSantaDraw()" class="px-5 py-3 rounded-xl bg-gradient-to-r from-red-600 to-amber-500 hover:from-red-500 hover:to-amber-400 text-white font-extrabold text-sm shadow-lg cursor-pointer">
                 ✨ Realizar / Sortear Ahora
               </button>
+              <button onclick="clearManualAssignments()" class="px-4 py-3 rounded-xl bg-rose-600/20 hover:bg-rose-600/30 text-xs font-bold text-rose-300 border border-rose-500/30 cursor-pointer">
+                🗑️ Limpiar asignaciones
+              </button>
               <button onclick="toggleSecretVisibility()" id="btnToggleSecrets" class="px-4 py-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-amber-300 cursor-pointer">
                 👁️ Mostrar / Ocultar Parejas
               </button>
@@ -412,7 +420,7 @@
                     <th class="py-2.5 px-3">Participante</th>
                     <th class="py-2.5 px-3">¿Ya revisó su amigo?</th>
                     <th class="py-2.5 px-3">Presupuesto Votado</th>
-                    <th class="py-2.5 px-3">Asignación (Oculta por defecto)</th>
+                    <th class="py-2.5 px-3">Asignación editable</th>
                   </tr>
                 </thead>
                 <tbody id="trackingTableBody" class="divide-y divide-white/10"></tbody>
@@ -491,6 +499,21 @@
     let currentParticipantId = null;
     let showSecretsInAdmin = false;
     let drawInProgress = false;
+    let editingParticipantId = null;
+
+    function normalizeAppState(state) {
+      if (!state || !state.draws || Object.keys(state.draws).length === 0) return null;
+      Object.values(state.draws).forEach(draw => {
+        draw.participants = Array.isArray(draw.participants) ? draw.participants : [];
+        draw.exclusions = Array.isArray(draw.exclusions) ? draw.exclusions : [];
+        draw.assignments = draw.assignments && typeof draw.assignments === "object" ? draw.assignments : {};
+        draw.isDrawn = Boolean(draw.isDrawn);
+      });
+      if (!state.draws[state.activeDrawId]) {
+        state.activeDrawId = Object.keys(state.draws)[0];
+      }
+      return state;
+    }
 
     // INICIALIZACIÓN
     window.addEventListener("DOMContentLoaded", async () => {
@@ -530,9 +553,8 @@
         const raw = localStorage.getItem(STORAGE_KEY);
         if (raw) {
           const parsed = JSON.parse(raw);
-          if (parsed && parsed.draws && Object.keys(parsed.draws).length > 0) {
-            appState = parsed;
-          }
+          const normalized = normalizeAppState(parsed);
+          if (normalized) appState = normalized;
         }
       } catch (e) {
         console.warn("Error leyendo almacenamiento local:", e);
@@ -578,7 +600,7 @@
         clearTimeout(timeoutId);
         const data = await res.json();
         if (data && data.draws) {
-          appState = data;
+          appState = normalizeAppState(data) || appState;
           saveToLocalStorage();
           refreshAllUI();
           if (notify) showToast("☁️ Datos actualizados desde la nube.", "success");
@@ -620,7 +642,7 @@
         try {
           const imported = JSON.parse(e.target.result);
           if (imported && imported.draws) {
-            appState = imported;
+            appState = normalizeAppState(imported) || appState;
             saveToLocalStorage();
             refreshAllUI();
             showToast("📂 Datos cargados exitosamente.", "success");
@@ -839,8 +861,86 @@
       draw.participants = draw.participants.filter(p => p.id !== id);
       draw.exclusions = draw.exclusions.filter(e => e.fromId !== id && e.toId !== id);
       delete draw.assignments[id];
+      Object.keys(draw.assignments).forEach(giverId => {
+        if (draw.assignments[giverId] === id) delete draw.assignments[giverId];
+      });
+      draw.isDrawn = false;
+      editingParticipantId = null;
       manualSaveAll();
       refreshAllUI();
+    }
+
+    function clearAllParticipants() {
+      const draw = getActiveDraw();
+      if (draw.participants.length === 0) {
+        showToast("ℹ️ La lista ya está vacía.", "warning");
+        return;
+      }
+      if (!confirm("¿Seguro que deseas eliminar todos los participantes y asignaciones de este sorteo?")) return;
+      draw.participants = [];
+      draw.exclusions = [];
+      draw.assignments = {};
+      draw.isDrawn = false;
+      editingParticipantId = null;
+      manualSaveAll();
+      refreshAllUI();
+      showToast("🗑️ Lista de participantes vaciada.", "success");
+    }
+
+    function editParticipant(id) {
+      editingParticipantId = id;
+      refreshAllUI();
+    }
+
+    function cancelParticipantEdit() {
+      editingParticipantId = null;
+      refreshAllUI();
+    }
+
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#039;");
+    }
+
+    function saveParticipantEdit(id) {
+      const draw = getActiveDraw();
+      const participant = draw.participants.find(p => p.id === id);
+      if (!participant) return;
+
+      const name = document.getElementById(`editName_${id}`).value.trim();
+      const role = document.getElementById(`editRole_${id}`).value;
+      const notes = document.getElementById(`editNotes_${id}`).value.trim();
+      const pin = document.getElementById(`editPin_${id}`).value.trim();
+
+      if (!name) {
+        showToast("⚠️ El nombre no puede quedar vacío.", "warning");
+        return;
+      }
+      if (!pin) {
+        showToast("⚠️ El PIN no puede quedar vacío.", "warning");
+        return;
+      }
+      if (!/^\d{1,8}$/.test(pin)) {
+        showToast("⚠️ El PIN debe contener solo números (máximo 8 dígitos).", "warning");
+        return;
+      }
+      if (draw.participants.some(p => p.id !== id && p.pin === pin)) {
+        showToast("⚠️ Ese PIN ya pertenece a otro participante.", "error");
+        return;
+      }
+
+      participant.name = name;
+      participant.role = role;
+      participant.notes = notes;
+      participant.pin = pin;
+      editingParticipantId = null;
+      manualSaveAll();
+      refreshAllUI();
+      showToast(`✅ Participante "${name}" actualizado.`, "success");
     }
 
     function copyAllCredentials() {
@@ -1088,6 +1188,69 @@
       renderTrackingTable();
     }
 
+    function clearManualAssignments() {
+      const draw = getActiveDraw();
+      if (!draw.isDrawn && Object.keys(draw.assignments).length === 0) {
+        showToast("ℹ️ No hay asignaciones para limpiar.", "warning");
+        return;
+      }
+      if (!confirm("¿Deseas borrar todas las asignaciones del sorteo?")) return;
+      draw.assignments = {};
+      draw.isDrawn = false;
+      manualSaveAll();
+      refreshAllUI();
+      showToast("🗑️ Asignaciones eliminadas. Puedes hacerlas manualmente.", "success");
+    }
+
+    function updateManualAssignment(giverId, receiverId) {
+      const draw = getActiveDraw();
+      if (!receiverId) {
+        delete draw.assignments[giverId];
+        draw.isDrawn = false;
+        manualSaveAll();
+        renderTrackingTable();
+        setDrawDiagnostics("Asignación manual parcial. Completa una pareja para cada participante.");
+        return;
+      }
+      if (giverId === receiverId) {
+        showToast("⚠️ Una persona no puede regalarse a sí misma.", "error");
+        refreshAllUI();
+        return;
+      }
+      if (draw.exclusions.some(e => e.fromId === giverId && e.toId === receiverId)) {
+        showToast("⚠️ Esta pareja está marcada como exclusión.", "error");
+        refreshAllUI();
+        return;
+      }
+      const alreadyUsed = Object.entries(draw.assignments).find(([otherGiver, otherReceiver]) =>
+        otherGiver !== giverId && otherReceiver === receiverId
+      );
+      if (alreadyUsed) {
+        showToast("⚠️ Ese participante ya recibió otra asignación.", "error");
+        refreshAllUI();
+        return;
+      }
+
+      draw.assignments[giverId] = receiverId;
+
+      const giverIds = draw.participants.map(p => p.id);
+      const receiverIds = Object.values(draw.assignments);
+      const complete = giverIds.every(id => draw.assignments[id]) &&
+        new Set(receiverIds).size === giverIds.length &&
+        giverIds.every(giverId => draw.participants.some(p => p.id === draw.assignments[giverId]));
+
+      draw.isDrawn = complete;
+      manualSaveAll();
+      refreshAllUI();
+      if (complete) {
+        setDrawDiagnostics(`Sorteo editable listo: ${giverIds.length} asignaciones únicas configuradas manualmente.`);
+        showToast("✅ Sorteo manual completo y listo.", "success");
+      } else {
+        setDrawDiagnostics("Asignación manual parcial. Completa todas las parejas.");
+        showToast("✅ Asignación manual guardada.", "success");
+      }
+    }
+
     // INTERFAZ DEL PARTICIPANTE
     function populateParticipantDropdown() {
       const draw = getActiveDraw();
@@ -1203,16 +1366,38 @@
       const tbody = document.getElementById("participantsTableBody");
       tbody.innerHTML = draw.participants.length === 0
         ? `<tr><td colspan="4" class="py-4 text-center text-slate-400 text-xs">No hay participantes registrados aún.</td></tr>`
-        : draw.participants.map(p => `
-          <tr class="hover:bg-white/5">
-            <td class="py-2.5 px-3 font-semibold text-white">${p.name}</td>
-            <td class="py-2.5 px-3 text-slate-300 text-xs">${p.role} ${p.notes ? `<span class="text-slate-400">(${p.notes})</span>` : ""}</td>
-            <td class="py-2.5 px-3 font-mono font-bold text-amber-400">${p.pin}</td>
-            <td class="py-2.5 px-3 text-right">
-              <button onclick="removeParticipant('${p.id}')" class="text-rose-400 hover:text-rose-300 text-xs font-bold cursor-pointer">Eliminar</button>
-            </td>
-          </tr>
-        `).join("");
+        : draw.participants.map(p => {
+          if (editingParticipantId === p.id) {
+            const roles = ["Docente", "Administrativo", "Dirección", "Apoyo / Otro", "Docente / Administrativo"];
+            return `
+              <tr class="bg-amber-500/5">
+                <td class="py-2 px-3"><input id="editName_${p.id}" value="${escapeHtml(p.name)}" class="glass-input w-full rounded-lg px-2 py-1.5 text-sm font-semibold" /></td>
+                <td class="py-2 px-3">
+                  <select id="editRole_${p.id}" class="glass-input w-full rounded-lg px-2 py-1.5 text-xs">
+                    ${roles.map(role => `<option value="${escapeHtml(role)}" ${p.role === role ? "selected" : ""}>${escapeHtml(role)}</option>`).join("")}
+                  </select>
+                  <input id="editNotes_${p.id}" value="${escapeHtml(p.notes || "")}" placeholder="Área / característica" class="glass-input w-full rounded-lg px-2 py-1.5 text-xs mt-1" />
+                </td>
+                <td class="py-2 px-3"><input id="editPin_${p.id}" value="${escapeHtml(p.pin)}" maxlength="8" inputmode="numeric" class="glass-input w-24 rounded-lg px-2 py-1.5 text-sm font-mono text-amber-300" /></td>
+                <td class="py-2 px-3 text-right whitespace-nowrap">
+                  <button onclick="saveParticipantEdit('${p.id}')" class="px-2 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer">Guardar</button>
+                  <button onclick="cancelParticipantEdit()" class="ml-1 px-2 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200 text-xs font-bold cursor-pointer">Cancelar</button>
+                </td>
+              </tr>
+            `;
+          }
+          return `
+            <tr class="hover:bg-white/5">
+              <td class="py-2.5 px-3 font-semibold text-white">${escapeHtml(p.name)}</td>
+              <td class="py-2.5 px-3 text-slate-300 text-xs">${escapeHtml(p.role)} ${p.notes ? `<span class="text-slate-400">(${escapeHtml(p.notes)})</span>` : ""}</td>
+              <td class="py-2.5 px-3 font-mono font-bold text-amber-400">${escapeHtml(p.pin)}</td>
+              <td class="py-2.5 px-3 text-right whitespace-nowrap">
+                <button onclick="editParticipant('${p.id}')" class="mr-2 text-sky-300 hover:text-sky-200 text-xs font-bold cursor-pointer">Editar</button>
+                <button onclick="removeParticipant('${p.id}')" class="text-rose-400 hover:text-rose-300 text-xs font-bold cursor-pointer">Eliminar</button>
+              </td>
+            </tr>
+          `;
+        }).join("");
 
       renderExclusionsUI();
       renderTrackingTable();
@@ -1226,9 +1411,18 @@
 
       tbody.innerHTML = draw.participants.map(p => {
         const targetId = draw.assignments[p.id];
-        const targetText = !draw.isDrawn
-          ? "Sin sortear"
-          : (showSecretsInAdmin ? `🎁 ${mapName(targetId)}` : "••••••••••");
+        const options = draw.participants.map(candidate => `
+          <option value="${candidate.id}" ${targetId === candidate.id ? "selected" : ""}>
+            ${escapeHtml(candidate.name)}
+          </option>
+        `).join("");
+        const targetText = `
+          <select onchange="updateManualAssignment('${p.id}', this.value)"
+            class="glass-input w-full min-w-48 rounded-lg px-2 py-1.5 text-xs font-semibold">
+            <option value="">-- Seleccionar --</option>
+            ${options}
+          </select>
+        `;
 
         return `
           <tr class="hover:bg-white/5">
