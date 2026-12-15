@@ -334,6 +334,9 @@
                 <button onclick="clearAllParticipants()" class="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-xs font-semibold text-rose-300 cursor-pointer">
                   🗑️ Vaciar lista
                 </button>
+                <button onclick="removeDuplicateParticipants()" class="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-xs font-semibold text-amber-300 cursor-pointer">
+                  🧹 Eliminar duplicados
+                </button>
               </div>
             </div>
             <div class="overflow-x-auto">
@@ -507,6 +510,49 @@
         draw.participants = Array.isArray(draw.participants) ? draw.participants : [];
         draw.exclusions = Array.isArray(draw.exclusions) ? draw.exclusions : [];
         draw.assignments = draw.assignments && typeof draw.assignments === "object" ? draw.assignments : {};
+        const uniqueParticipants = [];
+        const seenNames = new Set();
+        const seenPins = new Set();
+        const replacementIds = {};
+
+        draw.participants.forEach(participant => {
+          if (!participant || typeof participant !== "object") return;
+          const nameKey = String(participant.name || "").trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+          const pinKey = String(participant.pin || "").trim();
+          if (!nameKey) return;
+
+          if (seenNames.has(nameKey)) {
+            const original = uniqueParticipants.find(p =>
+              String(p.name || "").trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase() === nameKey
+            );
+            if (original) replacementIds[participant.id] = original.id;
+            return;
+          }
+
+          if (pinKey && seenPins.has(pinKey)) {
+            participant.pin = generateAvailablePinFromSet(draw, seenPins);
+          }
+          seenNames.add(nameKey);
+          if (participant.pin) seenPins.add(String(participant.pin));
+          uniqueParticipants.push(participant);
+        });
+
+        if (Object.keys(replacementIds).length > 0) {
+          draw.exclusions = draw.exclusions.map(e => ({
+            fromId: replacementIds[e.fromId] || e.fromId,
+            toId: replacementIds[e.toId] || e.toId
+          })).filter(e => e.fromId !== e.toId);
+          const assignments = {};
+          Object.entries(draw.assignments).forEach(([giverId, receiverId]) => {
+            const newGiver = replacementIds[giverId] || giverId;
+            const newReceiver = replacementIds[receiverId] || receiverId;
+            assignments[newGiver] = newReceiver;
+          });
+          draw.assignments = assignments;
+        }
+        draw.participants = uniqueParticipants;
+        draw.exclusions = Array.isArray(draw.exclusions) ? draw.exclusions : [];
+        draw.assignments = draw.assignments && typeof draw.assignments === "object" ? draw.assignments : {};
         draw.isDrawn = Boolean(draw.isDrawn);
       });
       if (!state.draws[state.activeDrawId]) {
@@ -554,7 +600,10 @@
         if (raw) {
           const parsed = JSON.parse(raw);
           const normalized = normalizeAppState(parsed);
-          if (normalized) appState = normalized;
+          if (normalized) {
+            appState = normalized;
+            saveToLocalStorage();
+          }
         }
       } catch (e) {
         console.warn("Error leyendo almacenamiento local:", e);
@@ -763,6 +812,17 @@
       return availablePins[Math.floor(Math.random() * availablePins.length)];
     }
 
+    function generateAvailablePinFromSet(draw, existingPins) {
+      for (let pin = 1000; pin <= 9999; pin++) {
+        const value = pin.toString();
+        if (!existingPins.has(value) && !draw.participants.some(p => p.pin === value)) {
+          existingPins.add(value);
+          return value;
+        }
+      }
+      return null;
+    }
+
     // AÑADIR PARTICIPANTE INDIVIDUAL
     function addSingleParticipant() {
       const draw = getActiveDraw();
@@ -773,6 +833,13 @@
 
       if (!name) {
         showToast("⚠️ Escribe el nombre del participante.", "warning");
+        return;
+      }
+      const normalizedName = name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+      if (draw.participants.some(p =>
+        String(p.name || "").trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase() === normalizedName
+      )) {
+        showToast("⚠️ Ya existe un participante con ese nombre.", "warning");
         return;
       }
       if (!pin) {
@@ -824,6 +891,12 @@
         const parts = line.split(",").map(s => s.trim());
         const name = parts[0];
         if (!name) continue;
+        const normalizedName = name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+        if (draw.participants.some(p =>
+          String(p.name || "").trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase() === normalizedName
+        )) {
+          continue;
+        }
         const role = parts[1] || "Docente / Administrativo";
         const notes = parts[2] || "";
         const pin = generateUniquePin(draw);
@@ -885,6 +958,65 @@
       manualSaveAll();
       refreshAllUI();
       showToast("🗑️ Lista de participantes vaciada.", "success");
+    }
+
+    function removeDuplicateParticipants() {
+      const draw = getActiveDraw();
+      const beforeCount = draw.participants.length;
+      const uniqueParticipants = [];
+      const replacementIds = {};
+      const seenNames = new Set();
+      const seenPins = new Set();
+
+      draw.participants.forEach(participant => {
+        const nameKey = String(participant.name || "").trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+        if (!nameKey) return;
+
+        if (seenNames.has(nameKey)) {
+          const original = uniqueParticipants.find(p =>
+            String(p.name || "").trim().normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase() === nameKey
+          );
+          if (original) replacementIds[participant.id] = original.id;
+          return;
+        }
+
+        if (participant.pin && seenPins.has(String(participant.pin))) {
+          participant.pin = generateAvailablePinFromSet(draw, seenPins);
+        }
+        seenNames.add(nameKey);
+        if (participant.pin) seenPins.add(String(participant.pin));
+        uniqueParticipants.push(participant);
+      });
+
+      if (Object.keys(replacementIds).length > 0) {
+        draw.exclusions = draw.exclusions
+          .map(e => ({
+            fromId: replacementIds[e.fromId] || e.fromId,
+            toId: replacementIds[e.toId] || e.toId
+          }))
+          .filter(e => e.fromId !== e.toId)
+          .filter((e, index, list) => list.findIndex(other => other.fromId === e.fromId && other.toId === e.toId) === index);
+
+        const assignments = {};
+        Object.entries(draw.assignments).forEach(([giverId, receiverId]) => {
+          const newGiver = replacementIds[giverId] || giverId;
+          const newReceiver = replacementIds[receiverId] || receiverId;
+          if (newGiver !== newReceiver) assignments[newGiver] = newReceiver;
+        });
+        draw.assignments = assignments;
+      }
+
+      draw.participants = uniqueParticipants;
+      const removedCount = beforeCount - uniqueParticipants.length;
+      draw.isDrawn = removedCount > 0 ? false : draw.isDrawn;
+      manualSaveAll();
+      refreshAllUI();
+      showToast(
+        removedCount > 0
+          ? `🧹 Se eliminaron ${removedCount} participantes duplicados.`
+          : "✅ No se encontraron nombres duplicados.",
+        removedCount > 0 ? "success" : "info"
+      );
     }
 
     function editParticipant(id) {
