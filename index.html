@@ -392,7 +392,7 @@
               <p class="text-xs text-slate-300 mt-1">Respeta todas las exclusiones configuradas y asegura que nadie se toque a sí mismo.</p>
             </div>
             <div class="flex flex-wrap gap-2">
-              <button onclick="runSecretSantaDraw()" class="px-5 py-3 rounded-xl bg-gradient-to-r from-red-600 to-amber-500 hover:from-red-500 hover:to-amber-400 text-white font-extrabold text-sm shadow-lg cursor-pointer">
+              <button id="runDrawButton" onclick="runSecretSantaDraw()" class="px-5 py-3 rounded-xl bg-gradient-to-r from-red-600 to-amber-500 hover:from-red-500 hover:to-amber-400 text-white font-extrabold text-sm shadow-lg cursor-pointer">
                 ✨ Realizar / Sortear Ahora
               </button>
               <button onclick="toggleSecretVisibility()" id="btnToggleSecrets" class="px-4 py-3 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-amber-300 cursor-pointer">
@@ -489,6 +489,7 @@
 
     let currentParticipantId = null;
     let showSecretsInAdmin = false;
+    let drawInProgress = false;
 
     // INICIALIZACIÓN
     window.addEventListener("DOMContentLoaded", async () => {
@@ -716,12 +717,14 @@
 
     // GENERACIÓN DE PIN ÚNICO
     function generateUniquePin(draw) {
-      let pin;
       const existingPins = new Set(draw.participants.map(p => p.pin));
-      do {
-        pin = Math.floor(1000 + Math.random() * 9000).toString();
-      } while (existingPins.has(pin));
-      return pin;
+      const availablePins = [];
+      for (let pin = 1000; pin <= 9999; pin++) {
+        const value = pin.toString();
+        if (!existingPins.has(value)) availablePins.push(value);
+      }
+      if (availablePins.length === 0) return null;
+      return availablePins[Math.floor(Math.random() * availablePins.length)];
     }
 
     // AÑADIR PARTICIPANTE INDIVIDUAL
@@ -738,6 +741,10 @@
       }
       if (!pin) {
         pin = generateUniquePin(draw);
+        if (!pin) {
+          showToast("⚠️ Se agotaron los PIN disponibles.", "error");
+          return;
+        }
       } else if (draw.participants.some(p => p.pin === pin)) {
         showToast("⚠️ Ese PIN ya está en uso por otro participante.", "error");
         return;
@@ -774,14 +781,20 @@
 
       const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
       let addedCount = 0;
+      let pinLimitReached = false;
 
-      lines.forEach((line, idx) => {
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx];
         const parts = line.split(",").map(s => s.trim());
         const name = parts[0];
-        if (!name) return;
+        if (!name) continue;
         const role = parts[1] || "Docente / Administrativo";
         const notes = parts[2] || "";
         const pin = generateUniquePin(draw);
+        if (!pin) {
+          pinLimitReached = true;
+          break;
+        }
 
         draw.participants.push({
           id: "p_" + Date.now() + "_" + idx + "_" + Math.floor(Math.random() * 1000),
@@ -794,12 +807,16 @@
           hasViewed: false
         });
         addedCount++;
-      });
+      }
 
       document.getElementById("bulkListInput").value = "";
       manualSaveAll();
       refreshAllUI();
-      showToast(`✅ Se agregaron ${addedCount} participantes correctamente.`, "success");
+      if (pinLimitReached) {
+        showToast(`⚠️ Se agregaron ${addedCount}. Se agotaron los PIN disponibles y los nombres restantes no fueron incluidos.`, "warning");
+      } else {
+        showToast(`✅ Se agregaron ${addedCount} participantes correctamente.`, "success");
+      }
     }
 
     function removeParticipant(id) {
@@ -904,60 +921,101 @@
       `).join("");
     }
 
-    // ALGORITMO DEL SORTEO (CON BACKTRACKING PARA RESPETAR EXCLUSIONES)
+    // ALGORITMO DEL SORTEO (Emparejamiento bipartito para respetar exclusiones)
+    function shuffle(values) {
+      const result = [...values];
+      for (let i = result.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [result[i], result[j]] = [result[j], result[i]];
+      }
+      return result;
+    }
+
+    function findSecretSantaAssignment(ids, isForbidden) {
+      // Emparejamiento bipartito: esta búsqueda encuentra una solución válida
+      // sin el backtracking explosivo ni cientos de reintentos aleatorios.
+      const matchedGiverByReceiver = {};
+      const giverOrder = shuffle(ids);
+
+      function augment(giverId, visitedReceivers) {
+        for (const receiverId of shuffle(ids)) {
+          if (visitedReceivers.has(receiverId) || isForbidden(giverId, receiverId)) continue;
+          visitedReceivers.add(receiverId);
+
+          const currentGiver = matchedGiverByReceiver[receiverId];
+          if (!currentGiver || augment(currentGiver, visitedReceivers)) {
+            matchedGiverByReceiver[receiverId] = giverId;
+            return true;
+          }
+        }
+        return false;
+      }
+
+      for (const giverId of giverOrder) {
+        if (!augment(giverId, new Set())) return null;
+      }
+
+      const result = {};
+      ids.forEach(giverId => {
+        const receiverId = Object.keys(matchedGiverByReceiver)
+          .find(id => matchedGiverByReceiver[id] === giverId);
+        if (!receiverId) return;
+        result[giverId] = receiverId;
+      });
+
+      return Object.keys(result).length === ids.length ? result : null;
+    }
+
     function runSecretSantaDraw() {
+      if (drawInProgress) return;
+
       const draw = getActiveDraw();
       const n = draw.participants.length;
       if (n < 2) {
         showToast("⚠️ Necesitas al menos 2 participantes para sortear.", "warning");
         return;
       }
-
-      const ids = draw.participants.map(p => p.id);
-      const isForbidden = (giver, receiver) => {
-        if (giver === receiver) return true;
-        return draw.exclusions.some(e => e.fromId === giver && e.toId === receiver);
-      };
-
-      // Intentar encontrar una asignación válida (Derangement con restricciones)
-      let solution = null;
-      for (let attempt = 0; attempt < 200; attempt++) {
-        const pool = [...ids].sort(() => Math.random() - 0.5);
-        const result = {};
-        const used = new Set();
-
-        function backtrack(idx) {
-          if (idx === n) return true;
-          const giver = ids[idx];
-          for (const candidate of pool) {
-            if (!used.has(candidate) && !isForbidden(giver, candidate)) {
-              used.add(candidate);
-              result[giver] = candidate;
-              if (backtrack(idx + 1)) return true;
-              used.delete(candidate);
-            }
-          }
-          return false;
-        }
-
-        if (backtrack(0)) {
-          solution = result;
-          break;
-        }
-      }
-
-      if (!solution) {
-        showToast("❌ Imposible realizar el sorteo con tantas exclusiones. Revisa las reglas A y B.", "error");
+      if (draw.isDrawn && !confirm("El sorteo ya existe. ¿Deseas reemplazar todas las asignaciones actuales?")) {
         return;
       }
 
-      draw.assignments = solution;
-      draw.isDrawn = true;
-      draw.participants.forEach(p => p.hasViewed = false);
+      const button = document.getElementById("runDrawButton");
+      drawInProgress = true;
+      if (button) {
+        button.disabled = true;
+        button.textContent = "⏳ Generando sorteo...";
+        button.classList.add("opacity-60", "cursor-wait");
+      }
 
-      manualSaveAll();
-      refreshAllUI();
-      showToast("🎉 ¡Sorteo realizado con éxito! Todos pueden ingresar con su PIN.", "success");
+      // Permitir pintar el estado de carga antes del cálculo.
+      setTimeout(() => {
+        const ids = draw.participants.map(p => p.id);
+        const isForbidden = (giver, receiver) => {
+          if (giver === receiver) return true;
+          return draw.exclusions.some(e => e.fromId === giver && e.toId === receiver);
+        };
+
+        const solution = findSecretSantaAssignment(ids, isForbidden);
+
+        if (!solution) {
+          showToast("❌ Imposible realizar el sorteo con estas exclusiones. Revisa las reglas A y B.", "error");
+        } else {
+          draw.assignments = solution;
+          draw.isDrawn = true;
+          draw.participants.forEach(p => p.hasViewed = false);
+
+          manualSaveAll();
+          refreshAllUI();
+          showToast("🎉 ¡Sorteo realizado con éxito! Todos pueden ingresar con su PIN.", "success");
+        }
+
+        drawInProgress = false;
+        if (button) {
+          button.disabled = false;
+          button.textContent = "✨ Realizar / Sortear Ahora";
+          button.classList.remove("opacity-60", "cursor-wait");
+        }
+      }, 30);
     }
 
     function toggleSecretVisibility() {
