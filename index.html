@@ -390,6 +390,7 @@
             <div>
               <h3 class="font-bold text-lg text-white">🎲 Ejecución y Seguimiento del Sorteo</h3>
               <p class="text-xs text-slate-300 mt-1">Respeta todas las exclusiones configuradas y asegura que nadie se toque a sí mismo.</p>
+              <p id="drawDiagnostics" class="text-xs text-slate-400 mt-2">Sin sortear.</p>
             </div>
             <div class="flex flex-wrap gap-2">
               <button id="runDrawButton" onclick="runSecretSantaDraw()" class="px-5 py-3 rounded-xl bg-gradient-to-r from-red-600 to-amber-500 hover:from-red-500 hover:to-amber-400 text-white font-extrabold text-sm shadow-lg cursor-pointer">
@@ -498,7 +499,11 @@
       document.getElementById("cloudEndpointInput").value = savedCloudUrl;
 
       if (savedCloudUrl) {
-        await syncFromCloud(false);
+        try {
+          await syncFromCloud(false);
+        } catch (e) {
+          console.warn("La sincronización inicial no estuvo disponible:", e);
+        }
       }
       refreshAllUI();
     });
@@ -538,16 +543,21 @@
       saveToLocalStorage();
       const cloudUrl = localStorage.getItem(CLOUD_URL_KEY);
       if (cloudUrl) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 2500);
         try {
           await fetch(cloudUrl, {
             method: "POST",
             mode: "no-cors",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(appState)
+            body: JSON.stringify(appState),
+            signal: controller.signal
           });
+          clearTimeout(timeoutId);
           showToast("✅ Guardado localmente y enviado a la nube.", "success");
           return;
         } catch (err) {
+          clearTimeout(timeoutId);
           showToast("⚠️ Guardado localmente. Error al sincronizar nube.", "warning");
           return;
         }
@@ -561,8 +571,11 @@
         if (notify) showToast("ℹ️ No hay URL de nube configurada. Usa 'Cargar archivo .json'.", "warning");
         return;
       }
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
       try {
-        const res = await fetch(cloudUrl);
+        const res = await fetch(cloudUrl, { signal: controller.signal });
+        clearTimeout(timeoutId);
         const data = await res.json();
         if (data && data.draws) {
           appState = data;
@@ -571,6 +584,7 @@
           if (notify) showToast("☁️ Datos actualizados desde la nube.", "success");
         }
       } catch (e) {
+        clearTimeout(timeoutId);
         if (notify) showToast("⚠️ No se pudo conectar con la nube.", "error");
       }
     }
@@ -921,7 +935,7 @@
       `).join("");
     }
 
-    // ALGORITMO DEL SORTEO (Emparejamiento bipartito para respetar exclusiones)
+    // ALGORITMO DEL SORTEO (emparejamiento máximo estable y completo)
     function shuffle(values) {
       const result = [...values];
       for (let i = result.length - 1; i > 0; i--) {
@@ -932,19 +946,28 @@
     }
 
     function findSecretSantaAssignment(ids, isForbidden) {
-      // Emparejamiento bipartito: esta búsqueda encuentra una solución válida
-      // sin el backtracking explosivo ni cientos de reintentos aleatorios.
-      const matchedGiverByReceiver = {};
+      const allowed = new Map();
+      ids.forEach(giver => {
+        allowed.set(giver, shuffle(ids.filter(receiver =>
+          receiver !== giver && !isForbidden(giver, receiver)
+        )));
+      });
+
+      for (const giver of ids) {
+        if (allowed.get(giver).length === 0) return null;
+      }
+
+      const matchedGiverByReceiver = new Map();
       const giverOrder = shuffle(ids);
 
       function augment(giverId, visitedReceivers) {
-        for (const receiverId of shuffle(ids)) {
-          if (visitedReceivers.has(receiverId) || isForbidden(giverId, receiverId)) continue;
+        for (const receiverId of allowed.get(giverId)) {
+          if (visitedReceivers.has(receiverId)) continue;
           visitedReceivers.add(receiverId);
 
-          const currentGiver = matchedGiverByReceiver[receiverId];
+          const currentGiver = matchedGiverByReceiver.get(receiverId);
           if (!currentGiver || augment(currentGiver, visitedReceivers)) {
-            matchedGiverByReceiver[receiverId] = giverId;
+            matchedGiverByReceiver.set(receiverId, giverId);
             return true;
           }
         }
@@ -956,14 +979,20 @@
       }
 
       const result = {};
-      ids.forEach(giverId => {
-        const receiverId = Object.keys(matchedGiverByReceiver)
-          .find(id => matchedGiverByReceiver[id] === giverId);
-        if (!receiverId) return;
+      matchedGiverByReceiver.forEach((giverId, receiverId) => {
         result[giverId] = receiverId;
       });
 
       return Object.keys(result).length === ids.length ? result : null;
+    }
+
+    function setDrawDiagnostics(message, isError = false) {
+      const diagnostics = document.getElementByById("drawDiagnostics");
+      if (!diagnostics) return;
+      diagnostics.textContent = message;
+      diagnostics.className = isError
+        ? "text-xs text-rose-300 mt-2"
+        : "text-xs text-slate-400 mt-2";
     }
 
     function runSecretSantaDraw() {
@@ -972,9 +1001,18 @@
       const draw = getActiveDraw();
       const n = draw.participants.length;
       if (n < 2) {
+        setDrawDiagnostics("Se necesitan al menos 2 participantes.", true);
         showToast("⚠️ Necesitas al menos 2 participantes para sortear.", "warning");
         return;
       }
+
+      const ids = draw.participants.map(p => p.id);
+      if (new Set(ids).size !== ids.length) {
+        setDrawDiagnostics("Hay participantes duplicados con el mismo identificador.", true);
+        showToast("❌ Hay identificadores duplicados. Exporta los datos y corrige la lista.", "error");
+        return;
+      }
+
       if (draw.isDrawn && !confirm("El sorteo ya existe. ¿Deseas reemplazar todas las asignaciones actuales?")) {
         return;
       }
@@ -986,10 +1024,22 @@
         button.textContent = "⏳ Generando sorteo...";
         button.classList.add("opacity-60", "cursor-wait");
       }
+      setDrawDiagnostics(`Generando una asignación completa con ${n} participantes y ${draw.exclusions.length} exclusiones.`);
 
       // Permitir pintar el estado de carga antes del cálculo.
       setTimeout(() => {
-        const ids = draw.participants.map(p => p.id);
+        try {
+        const validIds = new Set(ids);
+        const exclusionKeys = new Set();
+        const validExclusions = draw.exclusions.filter(e => {
+          if (!validIds.has(e.fromId) || !validIds.has(e.toId) || e.fromId === e.toId) return false;
+          const key = `${e.fromId}→${e.toId}`;
+          if (exclusionKeys.has(key)) return false;
+          exclusionKeys.add(key);
+          return true;
+        });
+        draw.exclusions = validExclusions;
+
         const isForbidden = (giver, receiver) => {
           if (giver === receiver) return true;
           return draw.exclusions.some(e => e.fromId === giver && e.toId === receiver);
@@ -998,6 +1048,15 @@
         const solution = findSecretSantaAssignment(ids, isForbidden);
 
         if (!solution) {
+          const noReceiver = ids.filter(giver =>
+            ids.every(receiver => giver === receiver || isForbidden(giver, receiver))
+          );
+          const detail = noReceiver.length
+            ? `Participante sin receptor posible: ${noReceiver.map(id =>
+                draw.participants.find(p => p.id === id)?.name || id
+              ).join(", ")}.`
+            : "El conjunto de exclusiones no tiene emparejamiento completo.";
+          setDrawDiagnostics(detail, true);
           showToast("❌ Imposible realizar el sorteo con estas exclusiones. Revisa las reglas A y B.", "error");
         } else {
           draw.assignments = solution;
@@ -1006,14 +1065,20 @@
 
           manualSaveAll();
           refreshAllUI();
+          setDrawDiagnostics(`Sorteo listo: ${n} asignaciones únicas y ${draw.exclusions.length} exclusiones respetadas.`);
           showToast("🎉 ¡Sorteo realizado con éxito! Todos pueden ingresar con su PIN.", "success");
         }
-
+        } catch (error) {
+          console.error("Error generando el sorteo:", error);
+          setDrawDiagnostics("Ocurrió un error inesperado al calcular el sorteo.", true);
+          showToast("❌ El sorteo no pudo calcularse. Tus datos locales están intactos.", "error");
+        } finally {
         drawInProgress = false;
         if (button) {
           button.disabled = false;
           button.textContent = "✨ Realizar / Sortear Ahora";
           button.classList.remove("opacity-60", "cursor-wait");
+        }
         }
       }, 30);
     }
@@ -1127,6 +1192,12 @@
 
       const draw = getActiveDraw();
       document.getElementById("participantCountBadge").textContent = draw.participants.length;
+
+      if (draw.isDrawn) {
+        setDrawDiagnostics(`Sorteo guardado: ${Object.keys(draw.assignments).length} asignaciones y ${draw.exclusions.length} exclusiones.`);
+      } else {
+        setDrawDiagnostics(`Listo para sortear: ${draw.participants.length} participantes y ${draw.exclusions.length} exclusiones.`);
+      }
 
       // Tabla participantes
       const tbody = document.getElementById("participantsTableBody");
